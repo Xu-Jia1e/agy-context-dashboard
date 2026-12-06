@@ -1,0 +1,299 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { MetricsStore } from './store.mjs';
+import { loadSidecarSdk } from './sdk.mjs';
+import { RuntimeUi, makeRendererSource } from '../../compat/runtime-ui.mjs';
+import { agentExecutables, isRemoteHeadlessHost, platformPaths } from '../../compat/platform.mjs';
+import { inspectHostArchive, inspectDesktopLaunch, ensureDesktopLaunchConfig } from '../../compat/launch-config.mjs';
+import { PreferencesStore } from '../../compat/preferences.mjs';
+import { SidecarOwner } from '../../compat/sidecar-owner.mjs';
+import { readHostTheme } from '../../compat/host-theme.mjs';
+import { readHostOrchestrator } from '../../compat/host-orchestrator.mjs';
+import { panelAppSource, panelPageSource } from './panel-source.mjs';
+import { scheduleHostRelaunch } from '../../compat/debug-relaunch.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const createTheme = createRequire(import.meta.url)('../../compat/theme.cjs');
+const themeCss = () => createTheme().css(':root');
+const paths = platformPaths();
+const ownership = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT ? new SidecarOwner(paths.data) : null;
+let settingsCache = {}, settingsAt = -Infinity;
+const owns = () => (!ownership || ownership.owns()) && settingsCache.enabled !== false;
+const store = new MetricsStore(undefined, { owns });
+const preferences = new PreferencesStore();
+let liveComposerModel = null;
+
+const metrics = async input => {
+  if (ownership && !await ownership.isOwner()) throw Error('Sidecar ownership changed');
+  runtimeSettings();
+  const [prefs, hostTheme, orchestratorSettings] = await Promise.all([
+    preferences.snapshot(),
+    readHostTheme({ file: paths.pluginConfig }),
+    readHostOrchestrator({ file: paths.pluginConfig }),
+  ]);
+  const liveTheme = integration.rendererTheme;
+  const theme = (liveTheme?.fontFamily || liveTheme?.monoFontFamily) ? { ...liveTheme, ...hostTheme } : hostTheme;
+  const quotaFetch = prefs?.quotaFetch !== false;
+  const base = await store.snapshot({ ...input, quotaFetch, orchestratorSettings });
+  return {
+    ...base,
+    ...(liveComposerModel ? { composerModel: liveComposerModel } : {}),
+    preferences: prefs,
+    theme,
+    orchestratorSettings,
+    integration: integration.health,
+  };
+};
+
+const staticFiles = { '/': ['index.html', 'text/html'], '/styles.css': ['styles.css', 'text/css'], '/format.mjs': ['format.mjs', 'text/javascript'] };
+const inlineSource = () => {
+  const file = readFileSync(join(HERE, '..', '..', 'compat', 'inline-widget.cjs'), 'utf8');
+  const i18n = readFileSync(join(HERE, '..', '..', 'compat', 'i18n.cjs'), 'utf8');
+  const theme = readFileSync(join(HERE, '..', '..', 'compat', 'theme.cjs'), 'utf8');
+  const extract = s => s.slice(s.indexOf('module.exports = ') + 'module.exports = '.length).trim().replace(/;$/, '');
+  return `window.__agPulseI18nFactory=(${extract(i18n)});window.__agPulseThemeFactory=(${extract(theme)});(${extract(file)})();`;
+};
+const i18nModule = () => { const s = readFileSync(join(HERE, '..', '..', 'compat', 'i18n.cjs'), 'utf8'); return 'export const createI18n=' + s.slice(s.indexOf('module.exports = ') + 'module.exports = '.length); };
+const themeModule = () => { const s = readFileSync(join(HERE, '..', '..', 'compat', 'theme.cjs'), 'utf8'); return 'export const createTheme=' + s.slice(s.indexOf('module.exports = ') + 'module.exports = '.length); };
+
+let settingsStatStamp = '';
+const statStamp = files => files.map(f => {
+  try {
+    const st = statSync(f, { bigint: true });
+    return `${st.mtimeNs ?? st.mtimeMs}:${st.ctimeNs ?? st.ctimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}).join('|');
+const runtimeSettings = () => {
+  if (Date.now() - settingsAt < 1000) return settingsCache;
+  const stamp = statStamp([paths.settings, paths.pluginConfig]);
+  if (stamp === settingsStatStamp) { settingsAt = Date.now(); return settingsCache; }
+  let settings = {};
+  try { settings = JSON.parse(readFileSync(paths.settings, 'utf8').replace(/^\uFEFF/, '')); } catch {}
+  try { if (JSON.parse(readFileSync(paths.pluginConfig, 'utf8').replace(/^\uFEFF/, '')).plugins?.['antigravity-pulse']?.enabled === false) settings.enabled = false; } catch {}
+  settingsCache = settings; settingsAt = Date.now(); settingsStatStamp = stamp; return settings;
+};
+
+let sidecarStartedAt = Date.now();
+const AUTO_RELAUNCH_WINDOW_MS = process.platform === 'win32' ? 60000 : 20000;
+let autoRelaunchTriggered = false;
+let missingPortTicks = 0, lastLaunchRepairAt = 0, cachedLaunch = null;
+const resolveHostResources = () => {
+  const s = runtimeSettings();
+  if (typeof s.appResources === 'string' && s.appResources) return s.appResources;
+  try {
+    for (const exe of agentExecutables()) {
+      const res = dirname(dirname(exe));
+      if (existsSync(join(res, 'app.asar'))) return res;
+    }
+  } catch {}
+  return null;
+};
+const syncLaunchConfig = async (force = false) => {
+  const s = runtimeSettings();
+  if (!owns() || s.enabled === false || s.inline === false || s.mode === 'legacy' || s.autoConfigureLaunch === false) {
+    return inspectDesktopLaunch();
+  }
+  if (force || !cachedLaunch || Date.now() - lastLaunchRepairAt >= 60000) {
+    lastLaunchRepairAt = Date.now();
+    cachedLaunch = await ensureDesktopLaunchConfig({
+      settingsPath: paths.settings,
+      appResources: resolveHostResources(),
+    });
+  }
+  return cachedLaunch;
+};
+
+const RENDERER_FILES = [
+  join(HERE, '..', '..', 'compat', 'i18n.cjs'),
+  join(HERE, '..', '..', 'compat', 'inline-widget.cjs'),
+  join(HERE, '..', '..', 'compat', 'theme.cjs'),
+];
+const RENDERER_STAT_FILES = [...RENDERER_FILES, join(HERE, '..', '..', 'plugin.json')];
+let cachedSourceStamp = '', cachedRendererCode = '';
+const rendererSource = () => {
+  try {
+    const stamp = statStamp(RENDERER_STAT_FILES);
+    if (stamp !== cachedSourceStamp || !cachedRendererCode) {
+      const parts = RENDERER_FILES.map(f => readFileSync(f, 'utf8'));
+      cachedRendererCode = makeRendererSource(parts[0], parts[1], parts[2], ownership?.token, ownership?.startedAt, '');
+      cachedSourceStamp = stamp;
+    }
+  } catch {}
+  return cachedRendererCode;
+};
+
+const integration = new RuntimeUi({
+  snapshot: input => {
+    if (input && Object.hasOwn(input, 'composerModel')) liveComposerModel = input.composerModel || null;
+    return metrics({ ...input, selectLatest: false });
+  },
+  preferences,
+  owner: ownership?.token,
+  owns: () => ownership ? ownership.isOwner() : true,
+  source: rendererSource(),
+  sourceForTarget: rendererSource,
+  dataDir: paths.data,
+  enabled: () => { const s = runtimeSettings(); return s.enabled !== false && s.inline !== false && s.mode !== 'legacy'; },
+  onTargets: () => { missingPortTicks = 0; },
+  diagnoseError: async error => {
+    if (error?.code !== 'ENOENT') { missingPortTicks = 0; return null; }
+    const hostResources = resolveHostResources();
+    if (isRemoteHeadlessHost({ server: store.client?.server, hasLocalHostApp: Boolean(hostResources) })) {
+      missingPortTicks = 0;
+      return {
+        state: 'unavailable',
+        reason: 'remote-hub',
+        message: 'Running in a remote SSH/WSL hub; the inline composer widget requires a local desktop renderer, while the side panel remains available.',
+      };
+    }
+    missingPortTicks++;
+    const host = await inspectHostArchive(hostResources);
+    const launch = await syncLaunchConfig();
+    if (host.requiresDebugFlag || (missingPortTicks >= 2 && store.serverPid)) {
+      const configured = Boolean(launch?.configured);
+      const launchHintCmd = process.platform === 'win32' ? 'python manage.py launch' : 'python3 manage.py launch';
+      return {
+        reason: 'debug-port-disabled',
+        ...(host.version ? { hostVersion: host.version } : {}),
+        launchConfigured: configured,
+        message: configured
+          ? `Host started without --remote-debugging-port=0; launch shortcuts are configured—fully quit and reopen Antigravity (or run ${launchHintCmd}).`
+          : `Antigravity 2.33+ requires --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 (or ${launchHintCmd}) for the inline widget.`,
+      };
+    }
+    return null;
+  },
+  onMissingDebugPort: async () => {
+    if (autoRelaunchTriggered) return;
+    if (Date.now() - sidecarStartedAt > AUTO_RELAUNCH_WINDOW_MS) return;
+    if (ownership && !await ownership.isOwner()) return;
+    const prefs = await preferences.snapshot();
+    if (!prefs || prefs.error || prefs.autoRelaunchDebug === false) return;
+    const result = await relaunchHost('auto');
+    if (result?.scheduled) autoRelaunchTriggered = true;
+  },
+});
+
+const relaunchHost = async reason => {
+  if (ownership && !await ownership.isOwner()) return { scheduled: false, reason: 'not-owner' };
+  return scheduleHostRelaunch({
+    dataDir: paths.data,
+    appResources: runtimeSettings().appResources,
+    reason,
+  });
+};
+
+if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+  const { SidecarApp, Response } = await loadSidecarSdk();
+  if (!await ownership.claim()) process.exit(0);
+  if (!isRemoteHeadlessHost({ server: store.client?.server, hasLocalHostApp: Boolean(resolveHostResources()) })) {
+    void syncLaunchConfig(true).catch(() => {});
+  }
+  const app = new SidecarApp();
+  for (const [path, [file, type]] of Object.entries(staticFiles)) app.api(path, () => new Response(path === '/' ? panelPageSource() : readFileSync(join(HERE, file), 'utf8'), { contentType: type, headers: { 'Cache-Control': 'no-store' } }), 'GET');
+  app.page('/app.js', () => new Response(panelAppSource(), { contentType: 'application/javascript', headers: { 'Cache-Control': 'no-store' } }));
+  app.page('/i18n.js', i18nModule);
+  app.page('/theme.js', themeModule);
+  app.api('/theme.css', () => new Response(themeCss(), { contentType: 'text/css' }), 'GET');
+  app.api('/api/metrics', data => metrics({
+    conversationId: data.conversationId || null,
+    force: data.force === true || data.force === '1',
+    quotaRefresh: data.quotaRefresh === true || data.quotaRefresh === '1',
+    ...(data.contextDetail === true || data.contextDetail === '1' ? { contextDetail: true } : {}),
+  }), 'GET');
+  app.api('/api/integration', () => integration.health, 'GET');
+  app.api('/api/preferences', () => preferences.snapshot(), 'GET');
+  app.api('/api/preferences', async data => {
+    try {
+      const saved = await preferences.set(data);
+      void integration.pushPreferences?.(saved);
+      return saved;
+    } catch {
+      return new Response(JSON.stringify({ error: '设置暂时无法读取或保存，请重试。' }), { status: 400, contentType: 'application/json' });
+    }
+  }, 'POST');
+  app.api('/api/relaunch-debug', async () => {
+    if (ownership && !await ownership.isOwner()) return new Response(JSON.stringify({ error: 'Sidecar ownership changed' }), { status: 403, contentType: 'application/json' });
+    try { return await relaunchHost('manual'); }
+    catch { return new Response(JSON.stringify({ error: 'Relaunch failed' }), { status: 500, contentType: 'application/json' }); }
+  }, 'POST');
+  app.run();
+  sidecarStartedAt = Date.now();
+  integration.start();
+  const shutdown = async () => {
+    store.dispose();
+    const exitTimer = setTimeout(() => process.exit(0), 2000); exitTimer.unref();
+    await integration.stop(); ownership.stop(); process.exit(0);
+  };
+  ownership.watch(shutdown);
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {
+    void shutdown();
+  });
+} else {
+  const port = Number(process.env.AG_PULSE_PORT || 17891);
+  const server = createServer(async (req, res) => {
+    const host = req.headers.host || '';
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) { res.writeHead(403); res.end(); return; }
+    const url = new URL(req.url, `http://${host}`);
+    if (url.pathname === '/api/preferences') {
+      const sameOrigin = req.headers.origin === `http://${host}`;
+      if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
+      res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (req.method === 'GET') { res.end(JSON.stringify(await preferences.snapshot())); return; }
+      if (req.method === 'POST' && sameOrigin && String(req.headers['content-type']).startsWith('application/json')) {
+        let body = '';
+        try {
+          for await (const chunk of req) { body += chunk; if (body.length > 1024) throw new Error('Preference payload too large'); }
+          const saved = await preferences.set(JSON.parse(body)); void integration.pushPreferences?.(saved); res.end(JSON.stringify(saved));
+        } catch { res.writeHead(400); res.end(JSON.stringify({ error: '设置暂时无法读取或保存，请重试。' })); }
+        return;
+      }
+      res.writeHead(405); res.end(); return;
+    }
+    if (url.pathname === '/api/relaunch-debug') {
+      const sameOrigin = req.headers.origin === `http://${host}`;
+      if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
+      res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (req.method === 'POST' && sameOrigin) {
+        try { res.end(JSON.stringify(await relaunchHost('manual'))); }
+        catch { res.writeHead(500); res.end(JSON.stringify({ error: 'Relaunch failed' })); }
+        return;
+      }
+      res.writeHead(405); res.end(); return;
+    }
+    if (req.method !== 'GET') { res.writeHead(405); res.end(); return; }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (url.pathname === '/api/metrics') {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
+      try {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(await metrics({
+          conversationId: url.searchParams.get('conversationId'),
+          force: url.searchParams.get('force') === '1',
+          quotaRefresh: url.searchParams.get('quotaRefresh') === '1',
+          ...(url.searchParams.get('contextDetail') === '1' ? { contextDetail: true } : {}),
+        })));
+      } catch { res.writeHead(500); res.end('{"error":"数据暂时不可用"}'); }
+      return;
+    }
+    if (url.pathname === '/api/integration') { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(integration.health)); return; }
+    if (url.pathname === '/preload.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end('// Standalone preview: no host bridge.'); return; }
+    if (url.pathname === '/i18n.js') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }); res.end(i18nModule()); return; }
+    if (url.pathname === '/theme.js') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }); res.end(themeModule()); return; }
+    if (url.pathname === '/theme.css') { res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }); res.end(themeCss()); return; }
+    if (url.pathname === '/inline-widget.js') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }); res.end(inlineSource()); return; }
+    if (url.pathname === '/app.js') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }); res.end(panelAppSource()); return; }
+    if (url.pathname.startsWith('/toolbar-preview')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(readFileSync(join(HERE, 'toolbar-preview.html'))); return; }
+    const file = staticFiles[url.pathname];
+    if (!file) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': `${file[1]}; charset=utf-8` });
+    res.end(url.pathname === '/' ? panelPageSource() : readFileSync(join(HERE, file[0])));
+  });
+  server.listen(port, '127.0.0.1', () => console.log(`Antigravity Dashboard: http://127.0.0.1:${port}`));
+}

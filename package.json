@@ -1,0 +1,15 @@
+{
+  "name": "agy-context-dashboard",
+  "version": "1.0.16",
+  "private": true,
+  "description": "Compact Antigravity token throughput and quota widget",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-timeout=60000 sidecars/panel/tests/*.test.mjs",
+    "test:lifecycle": "python -m unittest discover -s tests -v",
+    "test:ui": "node tools/check-theme-ui.mjs && node tools/check-localized-ui.mjs && node tools/check-inline-layout.mjs && node tools/check-inline-hover.mjs && node tools/check-density-motion.mjs && node tools/check-subagent-ui.mjs && node tools/check-teamwork-ui.mjs && node tools/check-sidebar-subagent-ui.mjs && node tools/check-collection-state-ui.mjs && node tools/check-cold-start-ui.mjs && node tools/check-widget-lifecycle.mjs && node tools/check-token-usage-ui.mjs && node tools/check-context-composition-ui.mjs",
+    "preview:motion": "node tools/check-density-motion.mjs --preview",
+    "package": "python manage.py package",
+    "test:panel-ui": "node tools/check-panel-ui.mjs && node tools/check-quota-groups-ui.mjs && node tools/check-multi-agent-ui.mjs && node tools/check-bar-customize-ui.mjs"
+  }
+}

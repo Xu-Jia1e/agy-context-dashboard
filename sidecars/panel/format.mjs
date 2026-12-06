@@ -1,0 +1,169 @@
+export function percent(fraction) {
+  return typeof fraction === 'number' && Number.isFinite(fraction) ? `${(fraction * 100).toFixed(1)}%` : '—';
+}
+export function rate(number) {
+  return typeof number === 'number' && Number.isFinite(number) ? number.toLocaleString('en-US', { maximumFractionDigits: 1, minimumFractionDigits: 1 }) : '—';
+}
+export function count(number) {
+  return typeof number === 'number' && Number.isFinite(number) ? number.toLocaleString('en-US') : '—';
+}
+export function smallCount(number) {
+  return typeof number === 'number' && Number.isFinite(number) ? (Math.abs(number) < 10000 ? String(number) : number.toLocaleString('en-US')) : '—';
+}
+export function elapsed(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
+  if (seconds < 60) return `${seconds.toFixed(2)} 秒`;
+  const whole = Math.round(seconds), h = Math.floor(whole / 3600), m = Math.floor(whole % 3600 / 60), s = whole % 60;
+  return `${h ? `${h}小时` : ''}${m}分${s}秒`;
+}
+export function countdown(resetAt, now = Date.now(), compact = false) {
+  const end = Date.parse(resetAt);
+  if (!Number.isFinite(end)) return '—';
+  if (end <= now) return '等待刷新';
+  const left = Math.ceil((end - now) / 1000), d = Math.floor(left / 86400), h = Math.floor(left % 86400 / 3600), m = Math.floor(left % 3600 / 60), s = left % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return `${d ? `${d}天 ` : ''}${pad(h)}:${pad(m)}${compact && d ? '' : `:${pad(s)}`}`;
+}
+export function resetDate(value) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' }).format(date) : '—';
+}
+export function apportionContextCells(segments, totalCells = 100) {
+  if (!Array.isArray(segments) || !Number.isInteger(totalCells) || totalCells <= 0) return [];
+  const visible = segments.filter(s => s && typeof s.id === 'string' && Number.isFinite(s.fraction) && s.fraction > 0 && Number.isFinite(s.tokens) && s.tokens > 0);
+  if (!visible.length) return [];
+  const fracSum = visible.reduce((sum, s) => sum + s.fraction, 0);
+  if (fracSum <= 0) return [];
+  const rows = visible.map((s, index) => {
+    const exact = (s.fraction / fracSum) * totalCells;
+    const base = Math.floor(exact);
+    return { id: s.id, tokens: s.tokens, fraction: s.fraction, exact, cells: base, rem: exact - base, index };
+  });
+  // Guarantee every positive non-remaining category occupies at least 1 cell when budget permits.
+  if (rows.length <= totalCells) {
+    for (const r of rows) {
+      if (r.id !== 'remaining' && r.cells === 0) {
+        r.cells = 1;
+        r.rem = -1;
+      }
+    }
+  }
+  let assigned = rows.reduce((sum, r) => sum + r.cells, 0);
+  if (assigned < totalCells) {
+    const order = [...rows].sort((a, b) => (b.rem - a.rem) || (b.exact - a.exact) || (a.index - b.index));
+    for (let i = 0; i < totalCells - assigned; i++) order[i % order.length].cells += 1;
+  } else if (assigned > totalCells) {
+    const order = [...rows].sort((a, b) => {
+      const aRem = a.id === 'remaining' ? 1 : 0, bRem = b.id === 'remaining' ? 1 : 0;
+      return (bRem - aRem) || (b.cells - a.cells) || (a.rem - b.rem) || (a.index - b.index);
+    });
+    let excess = assigned - totalCells;
+    for (const r of order) {
+      if (excess <= 0) break;
+      const minKeep = r.id === 'remaining' ? 0 : 1;
+      const cut = Math.min(excess, Math.max(0, r.cells - minKeep));
+      r.cells -= cut;
+      excess -= cut;
+    }
+  }
+  return rows.map(({ id, tokens, fraction, cells }) => ({ id, tokens, fraction, cells }));
+}
+export function adjustCompositionWidths(segments, minPct = 1.6) {
+  if (!Array.isArray(segments)) return [];
+  const visible = segments.filter(s => s && Number.isFinite(s.fraction) && s.fraction > 0 && Number.isFinite(s.tokens) && s.tokens > 0);
+  if (!visible.length) return [];
+  const widths = visible.map(s => Math.min(100, s.fraction * 100));
+  if (visible.length === 1) return widths;
+  const floor = Math.max(0, Math.min(minPct, 100 / visible.length));
+  let deficit = 0;
+  for (let i = 0; i < visible.length; i++) {
+    if (visible[i].id !== 'remaining' && widths[i] > 0 && widths[i] < floor) {
+      deficit += floor - widths[i];
+      widths[i] = floor;
+    }
+  }
+  if (deficit > 0) {
+    // Prefer deducting from remaining space first, then largest segments above floor.
+    const remIdx = visible.findIndex(s => s.id === 'remaining');
+    if (remIdx >= 0 && widths[remIdx] > 0) {
+      const take = Math.min(deficit, widths[remIdx]);
+      widths[remIdx] -= take;
+      deficit -= take;
+    }
+    if (deficit > 0) {
+      const donors = widths
+        .map((w, i) => ({ i, spare: Math.max(0, w - floor) }))
+        .filter(d => d.spare > 0 && visible[d.i].id !== 'remaining');
+      const totalSpare = donors.reduce((s, d) => s + d.spare, 0);
+      if (totalSpare > 0) {
+        const ratio = Math.min(1, deficit / totalSpare);
+        for (const d of donors) widths[d.i] -= d.spare * ratio;
+      }
+    }
+  }
+  const sum = widths.reduce((s, w) => s + w, 0);
+  if (sum > 100) {
+    const scale = 100 / sum;
+    for (let i = 0; i < widths.length; i++) widths[i] *= scale;
+  }
+  return widths;
+}
+export function extractTopContextItems(composition, limit = 5) {
+  const drilldown = composition?.customization?.drilldown;
+  if (!Array.isArray(drilldown) || !drilldown.length || limit <= 0) return [];
+  const maxTokens = Number.isFinite(composition?.maxTokens) && composition.maxTokens > 0 ? composition.maxTokens : 0;
+  const sanitizePath = value => {
+    const raw = String(value || '').trim();
+    const m = raw.match(/^(?:\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)([\\/].*)$/);
+    return m ? `~${m[1]}` : raw;
+  };
+  const items = [];
+  for (const grp of drilldown) {
+    const groupId = String(grp?.id || grp?.name || 'other');
+    const children = Array.isArray(grp?.children) ? grp.children : [];
+    for (const child of children) {
+      if (!child || !Number.isFinite(child.tokens) || child.tokens <= 0) continue;
+      const display = sanitizePath(child.name);
+      const base = display.split(/[\\/]/).filter(Boolean).at(-1) || display;
+      items.push({
+        name: base,
+        path: display,
+        groupId,
+        tokens: child.tokens,
+        share: maxTokens > 0 ? child.tokens / maxTokens : 0,
+      });
+    }
+  }
+  items.sort((a, b) => (b.tokens - a.tokens) || a.name.localeCompare(b.name));
+  return items.slice(0, limit);
+}
+export function buildContextReport({ composition, model = '', labels = {} } = {}) {
+  if (!composition || !Number.isFinite(composition.maxTokens) || composition.maxTokens <= 0) return '';
+  const used = Number.isFinite(composition.usedTokens) ? composition.usedTokens : 0;
+  const max = composition.maxTokens;
+  const pct = ((used / max) * 100).toFixed(1);
+  const free = Math.max(0, max - used);
+  const fmt = n => Number(n).toLocaleString('en-US');
+  const lines = [];
+  const header = model ? `上下文报告 · ${String(model).replace(/[\r\n]+/g, ' ').trim()}` : '上下文报告';
+  lines.push(header);
+  lines.push(`窗口占用：${fmt(used)} / ${fmt(max)} tokens（已用 ${pct}% · 剩余 ${fmt(free)}）`);
+  const segs = Array.isArray(composition.segments) ? composition.segments.filter(s => s && s.id !== 'remaining' && s.tokens > 0) : [];
+  if (segs.length) {
+    lines.push('构成明细：');
+    for (const s of segs) {
+      const label = labels[s.id] || s.id;
+      const sp = s.fraction > 0 ? `${(s.fraction * 100).toFixed(1)}%` : '<0.1%';
+      lines.push(`- ${label}: ${fmt(s.tokens)} (${sp})`);
+    }
+  }
+  const top = extractTopContextItems(composition, 5);
+  if (top.length) {
+    lines.push('高占用配置项：');
+    for (const item of top) {
+      const grp = labels[item.groupId] || item.groupId;
+      lines.push(`- [${grp}] ${item.name}: ${fmt(item.tokens)}`);
+    }
+  }
+  return lines.join('\n');
+}
